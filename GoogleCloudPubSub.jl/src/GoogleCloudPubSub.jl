@@ -29,7 +29,7 @@ struct PubSubClient
     is_emulator::Bool
 end
 
-function PubSubClient(; project::String,
+function PubSubClient(; project::Union{AbstractString, Nothing}=nothing,
                        creds::Union{GoogleAuth.Credentials, Nothing}=nothing,
                        endpoint::Union{String, Nothing}=nothing)
     ep, is_emu = GoogleApiCore.resolve_endpoint(;
@@ -37,7 +37,10 @@ function PubSubClient(; project::String,
         explicit      = endpoint,
         production    = "https://pubsub.googleapis.com")
     resolved = is_emu ? nothing : (creds === nothing ? GoogleAuth.get_application_default() : creds)
-    return PubSubClient(project, resolved, ep, is_emu)
+    pid = project !== nothing ? String(project) : GoogleAuth.default_project_id(resolved)
+    pid === nothing && throw(ArgumentError(
+        "Could not determine project; pass it explicitly or set GOOGLE_CLOUD_PROJECT"))
+    return PubSubClient(pid, resolved, ep, is_emu)
 end
 
 # Backwards-compat positional shim for the workflow example

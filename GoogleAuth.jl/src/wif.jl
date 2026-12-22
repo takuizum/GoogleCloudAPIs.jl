@@ -44,13 +44,15 @@ struct ExternalAccountCredentials <: Credentials
     credential_source::Dict{String, Any}
     service_account_impersonation_url::Union{String, Nothing}
     scopes::Vector{String}
+    quota_project_id::Union{String, Nothing}
 
     function ExternalAccountCredentials(audience::AbstractString,
                                         subject_token_type::AbstractString,
                                         token_url::AbstractString,
                                         credential_source::AbstractDict;
                                         service_account_impersonation_url::Union{AbstractString, Nothing}=nothing,
-                                        scopes::AbstractVector{<:AbstractString}=String[])
+                                        scopes::AbstractVector{<:AbstractString}=String[],
+                                        quota_project_id::Union{AbstractString, Nothing}=nothing)
         source = Dict{String, Any}(String(k) => v for (k, v) in credential_source)
         if haskey(source, "environment_id") || haskey(source, "executable")
             error("Unsupported credential_source for external_account: only " *
@@ -60,11 +62,13 @@ struct ExternalAccountCredentials <: Credentials
         if !haskey(source, "file") && !haskey(source, "url")
             error("external_account credential_source must contain \"file\" or \"url\".")
         end
+        qp = (quota_project_id === nothing || isempty(quota_project_id)) ? nothing : String(quota_project_id)
         new(String(audience), String(subject_token_type), String(token_url),
             source,
             service_account_impersonation_url === nothing ? nothing :
                 String(service_account_impersonation_url),
-            collect(String, scopes))
+            collect(String, scopes),
+            qp)
     end
 end
 
@@ -81,8 +85,11 @@ function ExternalAccountCredentials(d::AbstractDict; scopes::AbstractVector{<:Ab
             haskey(d, "service_account_impersonation_url") ?
                 String(d["service_account_impersonation_url"]) : nothing,
         scopes = scopes,
+        quota_project_id = _extract_quota_project_id(d),
     )
 end
+
+quota_project_id(c::ExternalAccountCredentials) = c.quota_project_id
 
 function Base.show(io::IO, c::ExternalAccountCredentials)
     source_kind = haskey(c.credential_source, "file") ? "file" : "url"
@@ -95,7 +102,8 @@ with_scopes(c::ExternalAccountCredentials, scopes::AbstractVector{<:AbstractStri
     ExternalAccountCredentials(c.audience, c.subject_token_type, c.token_url,
                                c.credential_source;
                                service_account_impersonation_url=c.service_account_impersonation_url,
-                               scopes=scopes)
+                               scopes=scopes,
+                               quota_project_id=c.quota_project_id)
 
 """
     _fetch_subject_token(source::AbstractDict) -> String
