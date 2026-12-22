@@ -7,7 +7,7 @@ services:
     command: -scheme http
 
   pubsub-emulator:
-    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:477.0.0-emulators
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
     ports:
       - "8085:8085"
     command: gcloud beta emulators pubsub start --host-port=0.0.0.0:8085
