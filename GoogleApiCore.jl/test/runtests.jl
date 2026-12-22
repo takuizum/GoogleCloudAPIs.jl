@@ -393,17 +393,6 @@ get_next_token(::SzPage) = nothing
     end
 
     @testset "do_request_with_retry: non-seekable response_stream is not retried" begin
-        struct NonSeekableIO <: IO
-            buf::Vector{UInt8}
-        end
-        Base.write(io::NonSeekableIO, x::UInt8) = (push!(io.buf, x); 1)
-        Base.unsafe_write(io::NonSeekableIO, p::Ptr{UInt8}, n::UInt) = begin
-            append!(io.buf, unsafe_wrap(Array, p, Int(n)))
-            return Int(n)
-        end
-        Base.isopen(::NonSeekableIO) = true
-        Base.close(::NonSeekableIO) = nothing
-
         hits = Ref(0)
         port = free_port()
         server = HTTP.serve!(port) do _req
@@ -412,10 +401,10 @@ get_next_token(::SzPage) = nothing
         end
         try
             cfg = RetryConfig(initial_delay=0.0, max_attempts=3)
-            sink = NonSeekableIO(UInt8[])
+            # devnull is a standard non-seekable IO (truncate throws MethodError)
             @test_throws GoogleAPIError do_request_with_retry(
                 "GET", "http://127.0.0.1:$port/", [], "";
-                config=cfg, response_stream=sink)
+                config=cfg, response_stream=devnull)
             @test hits[] == 1
         finally
             close(server)

@@ -140,8 +140,13 @@ function do_request_with_retry(method::String, url::String, headers=[], body="";
         send_body = is_io_body ? body : req.body
 
         resp = try
+            # Disable HTTP.jl's own internal retry by default so this loop is
+            # the single source of truth (ensuring sign! refreshes tokens,
+            # RetryConfig / Retry-After are respected, and non-seekable streams
+            # are never silently retried).
+            retry_kw = haskey(kwargs, :retry) ? (;) : (; retry=false)
             HTTP.request(req.method, req.target, req.headers, send_body;
-                         status_exception=false, kwargs...)
+                         status_exception=false, retry_kw..., kwargs...)
         catch e
             if !is_io_body && can_retry_method && _is_transient_error(e) &&
                attempt < config.max_attempts && _rewind_stream!(resp_stream)
