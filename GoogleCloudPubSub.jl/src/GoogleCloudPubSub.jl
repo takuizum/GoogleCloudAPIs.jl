@@ -9,9 +9,9 @@ import GoogleApiCore
 
 export PubSubClient, Topic, Subscription, PubSubMessage
 export create_topic, delete_topic, get_topic, list_topics, exists
-export publish
+export publish, BatchPublisher, flush!
 export create_subscription, delete_subscription, get_subscription, list_subscriptions
-export pull, acknowledge
+export pull, acknowledge, modify_ack_deadline
 
 """
     PubSubClient(; project, creds=nothing, endpoint=nothing)

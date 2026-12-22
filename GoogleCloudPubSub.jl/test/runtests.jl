@@ -196,6 +196,61 @@ get_token(::MockPSCreds) = GoogleAuth.Token("mock-ps-token", 3600, "Bearer")
         end
     end
 
+    # ── Issue #55: modify_ack_deadline & BatchPublisher ─────
+    @testset "modify_ack_deadline extends lease and retries on 503 (mock)" begin
+        port = free_port()
+        hits = Ref(0)
+        seen_body = Ref{Dict{String, Any}}()
+        server = HTTP.serve!(port) do req
+            hits[] += 1
+            seen_body[] = JSON.parse(String(req.body))
+            status = hits[] == 1 ? 503 : 200
+            HTTP.Response(status, ["Content-Type" => "application/json"], "{}")
+        end
+        try
+            client = PubSubClient("p", nothing, "http://127.0.0.1:$port", true)
+            @test_throws ArgumentError modify_ack_deadline(client, "sub-1", ["ACK-1"], -1)
+            @test_throws ArgumentError modify_ack_deadline(client, "sub-1", ["ACK-1"], 601)
+            @test modify_ack_deadline(client, "sub-1", ["ACK-1", "ACK-2"], 120) === nothing
+            @test hits[] == 2
+            @test seen_body[]["ackIds"] == ["ACK-1", "ACK-2"]
+            @test seen_body[]["ackDeadlineSeconds"] == 120
+
+            msg = PubSubMessage(UInt8[1], Dict{String,String}(), "m1", nothing, "ACK-SINGLE")
+            @test modify_ack_deadline(client, "sub-1", msg, 0) === nothing
+            @test seen_body[]["ackIds"] == ["ACK-SINGLE"]
+            @test seen_body[]["ackDeadlineSeconds"] == 0
+        finally
+            close(server)
+        end
+    end
+
+    @testset "BatchPublisher batches by count/bytes and flushes on exit (mock)" begin
+        port = free_port()
+        batches = Vector{Int}()
+        counter = Ref(0)
+        server = HTTP.serve!(port) do req
+            doc = JSON.parse(String(req.body))
+            n = length(doc["messages"])
+            push!(batches, n)
+            ids = [string(counter[] += 1) for _ in 1:n]
+            HTTP.Response(200, ["Content-Type" => "application/json"],
+                          JSON.json(Dict("messageIds" => ids)))
+        end
+        try
+            client = PubSubClient("p", nothing, "http://127.0.0.1:$port", true)
+            BatchPublisher(client, "topic-b"; max_messages=3) do bp
+                for i in 1:7
+                    publish(bp, "msg-$i")
+                end
+            end
+            # 7 messages with max_messages=3 => 3, 3, then 1 flushed on do-block exit
+            @test batches == [3, 3, 1]
+        finally
+            close(server)
+        end
+    end
+
     # ── Subscription CRUD (mock) ────────────────────────────
     @testset "create_subscription (mock)" begin
         port = free_port()

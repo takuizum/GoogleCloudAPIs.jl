@@ -80,3 +80,101 @@ function _parse_pull_message(received)
         haskey(received, "ackId")  ? String(received["ackId"])  : nothing,
     )
 end
+
+function _approx_message_bytes(msg::PubSubMessage)
+    n = length(msg.data)
+    for (k, v) in msg.attributes
+        n += ncodeunits(k) + ncodeunits(v)
+    end
+    return n
+end
+
+"""
+    BatchPublisher(client, topic_id; max_messages=100, max_bytes=1_000_000)
+
+Thread-safe batching publisher that buffers messages and automatically sends
+them via [`publish`](@ref) whenever `max_messages` or `max_bytes` is reached.
+Call [`flush!`](@ref) (or use the `do`-block form) to send any remaining
+buffered messages:
+
+```julia
+BatchPublisher(ps, "my-topic"; max_messages=50) do bp
+    for i in 1:200
+        publish(bp, "event-\$i")
+    end
+end
+```
+"""
+mutable struct BatchPublisher
+    client::PubSubClient
+    topic_id::String
+    max_messages::Int
+    max_bytes::Int
+    _buffer::Vector{PubSubMessage}
+    _buffered_bytes::Int
+    _lock::ReentrantLock
+
+    function BatchPublisher(client::PubSubClient, topic_id::AbstractString;
+                            max_messages::Int=100, max_bytes::Int=1_000_000)
+        max_messages >= 1 || throw(ArgumentError("max_messages must be >= 1"))
+        max_bytes >= 1    || throw(ArgumentError("max_bytes must be >= 1"))
+        new(client, String(topic_id), max_messages, max_bytes,
+            PubSubMessage[], 0, ReentrantLock())
+    end
+end
+
+function BatchPublisher(f::Function, client::PubSubClient, topic_id::AbstractString; kwargs...)
+    bp = BatchPublisher(client, topic_id; kwargs...)
+    try
+        f(bp)
+    finally
+        flush!(bp)
+    end
+end
+
+"""
+    flush!(bp::BatchPublisher) -> Vector{String}
+
+Publish all currently buffered messages and return the assigned message IDs.
+"""
+function flush!(bp::BatchPublisher)
+    batch = Base.@lock bp._lock begin
+        isempty(bp._buffer) && return String[]
+        b = copy(bp._buffer)
+        empty!(bp._buffer)
+        bp._buffered_bytes = 0
+        b
+    end
+    return publish(bp.client, bp.topic_id, batch)
+end
+
+Base.close(bp::BatchPublisher) = (flush!(bp); nothing)
+
+function publish(bp::BatchPublisher, msg::PubSubMessage)
+    msg_bytes = _approx_message_bytes(msg)
+    to_send = Base.@lock bp._lock begin
+        batch = nothing
+        if !isempty(bp._buffer) &&
+           (length(bp._buffer) >= bp.max_messages ||
+            bp._buffered_bytes + msg_bytes > bp.max_bytes)
+            batch = copy(bp._buffer)
+            empty!(bp._buffer)
+            bp._buffered_bytes = 0
+        end
+        push!(bp._buffer, msg)
+        bp._buffered_bytes += msg_bytes
+        if length(bp._buffer) >= bp.max_messages || bp._buffered_bytes >= bp.max_bytes
+            extra = copy(bp._buffer)
+            empty!(bp._buffer)
+            bp._buffered_bytes = 0
+            batch = batch === nothing ? extra : vcat(batch, extra)
+        end
+        batch
+    end
+    to_send === nothing && return String[]
+    return publish(bp.client, bp.topic_id, to_send)
+end
+
+publish(bp::BatchPublisher, data::Union{AbstractVector{UInt8}, AbstractString};
+        attributes::AbstractDict=Dict{String,String}()) =
+    publish(bp, PubSubMessage(data; attributes=attributes))

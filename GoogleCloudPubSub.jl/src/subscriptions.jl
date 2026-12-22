@@ -132,3 +132,33 @@ function acknowledge(client::PubSubClient, sub_id::AbstractString,
     msg.ack_id === nothing && return nothing
     return acknowledge(client, sub_id, [msg.ack_id])
 end
+
+"""
+    modify_ack_deadline(client, subscription_id, ack_ids, ack_deadline_seconds) -> Nothing
+    modify_ack_deadline(client, subscription_id, msg::PubSubMessage, ack_deadline_seconds) -> Nothing
+
+Extend (or reset to `0` to nack immediately) the ack deadline for one or more
+pulled messages. `ack_deadline_seconds` must be between `0` and `600`.
+Transient errors (429/5xx) are retried automatically (`idempotent=true`).
+"""
+function modify_ack_deadline(client::PubSubClient, sub_id::AbstractString,
+                             ack_ids::AbstractVector{<:AbstractString},
+                             ack_deadline_seconds::Int)
+    0 <= ack_deadline_seconds <= 600 ||
+        throw(ArgumentError("ack_deadline_seconds must be between 0 and 600"))
+    isempty(ack_ids) && return nothing
+    body = JSON.json(Dict(
+        "ackIds"             => collect(String, ack_ids),
+        "ackDeadlineSeconds" => ack_deadline_seconds,
+    ))
+    path = _subscription_path(client, sub_id) * ":modifyAckDeadline"
+    _request(client, "POST", path; body=body, content_type="application/json",
+             idempotent=true)
+    return nothing
+end
+
+function modify_ack_deadline(client::PubSubClient, sub_id::AbstractString,
+                             msg::PubSubMessage, ack_deadline_seconds::Int)
+    msg.ack_id === nothing && return nothing
+    return modify_ack_deadline(client, sub_id, [msg.ack_id], ack_deadline_seconds)
+end
