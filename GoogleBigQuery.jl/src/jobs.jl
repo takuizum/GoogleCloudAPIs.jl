@@ -12,8 +12,11 @@ Execute a SQL query against BigQuery and return the full result set.
   See the `_bq_param_type` docstring for the type mapping.
 * `format=:json` (default): parse rows from the REST API response into
   `Vector{NamedTuple}`. Works for all result sizes supported by `jobs.query`.
-* `format=:arrow`: same as `:json` but converts the result to `Arrow.Table`
-  client-side. Provides a columnar interface without requiring gRPC.
+* `format=:columnar`: parse pages directly into a `NamedTuple` of typed column
+  `Vector`s (a `Tables.jl` column table), avoiding per-row `NamedTuple` boxing
+  and significantly reducing memory and CPU overhead on large result sets.
+* `format=:arrow`: parse directly into typed columns and convert to
+  `Arrow.Table` client-side without materializing intermediate row `NamedTuple`s.
 * `timeout_ms`: server-side wait passed to `jobs.query` (`timeoutMs`).
 * `poll_timeout`: client-side deadline in seconds for the whole job to
   complete. Throws `GoogleApiCore.TimeoutError` when exceeded.
@@ -45,7 +48,8 @@ function query(client::BQClient, sql::AbstractString;
                timeout_ms::Int=10_000,
                max_results::Union{Int, Nothing}=nothing,
                poll_timeout::Real=600.0)
-    format in (:arrow, :json) || throw(ArgumentError("format must be :arrow or :json"))
+    format in (:arrow, :columnar, :json) ||
+        throw(ArgumentError("format must be :arrow, :columnar, or :json"))
 
     body = Dict{String, Any}(
         "query" => sql,
@@ -72,9 +76,13 @@ function query(client::BQClient, sql::AbstractString;
     location = haskey(job_ref, "location") ? String(job_ref["location"]) : nothing
 
     deadline = time() + Float64(poll_timeout)
-    rows = _collect_json(client, initial, job_id, location, max_results, deadline,
+    if format == :columnar || format == :arrow
+        cols = _collect_columns(client, initial, job_id, location, max_results,
+                                deadline, Float64(poll_timeout))
+        return format == :arrow ? _columns_to_arrow(cols) : cols
+    end
+    return _collect_json(client, initial, job_id, location, max_results, deadline,
                          Float64(poll_timeout))
-    format == :arrow ? _rows_to_arrow(rows) : rows
 end
 
 function _get_results_page(client::BQClient, job_id::AbstractString,
@@ -97,15 +105,13 @@ function _get_results_page(client::BQClient, job_id::AbstractString,
 end
 
 
-function _collect_json(client::BQClient, first_page, job_id, location, max_results,
-                       deadline::Float64, poll_timeout::Float64)
-    out = NamedTuple[]
+function _collect_columns(client::BQClient, first_page, job_id, location, max_results,
+                          deadline::Float64, poll_timeout::Float64)
     page = first_page
     poll_interval = 0.2
-    # The schema is only present once the job is complete, so it must be
-    # parsed from the first *complete* page (the initial jobs.query response
-    # carries no schema when jobComplete=false).
-    schema_fields = nothing
+    names = nothing
+    parsers = nothing
+    cols = nothing
     while true
         if !get(page, "jobComplete", true)
             if time() >= deadline
@@ -117,13 +123,57 @@ function _collect_json(client::BQClient, first_page, job_id, location, max_resul
             page = _get_results_page(client, job_id, nothing, location; max_results=max_results)
             continue
         end
-        if schema_fields === nothing
+        if cols === nothing
             schema_fields = _parse_schema(page)
+            names   = Tuple(f.name for f in schema_fields)
+            parsers = [_column_parser(f) for f in schema_fields]
+            cols    = AbstractVector[_make_column_vector(f) for f in schema_fields]
         end
         rows = get(page, "rows", nothing)
         if rows !== nothing
+            _append_rows_to_columns!(cols, parsers, rows)
+        end
+        token = get(page, "pageToken", nothing)
+        if token === nothing || isempty(token)
+            break
+        end
+        page = _get_results_page(client, job_id, token, location; max_results=max_results)
+    end
+    cols === nothing && return NamedTuple()
+    return NamedTuple{names}(Tuple(cols))
+end
+
+function _collect_json(client::BQClient, first_page, job_id, location, max_results,
+                       deadline::Float64, poll_timeout::Float64)
+    out = NamedTuple[]
+    page = first_page
+    poll_interval = 0.2
+    # The schema is only present once the job is complete, so it must be
+    # parsed from the first *complete* page (the initial jobs.query response
+    # carries no schema when jobComplete=false).
+    names = nothing
+    parsers = nothing
+    while true
+        if !get(page, "jobComplete", true)
+            if time() >= deadline
+                throw(GoogleApiCore.TimeoutError(
+                    "BigQuery job $(job_id) did not complete", poll_timeout))
+            end
+            sleep(poll_interval)
+            poll_interval = min(poll_interval * 1.5, 5.0)
+            page = _get_results_page(client, job_id, nothing, location; max_results=max_results)
+            continue
+        end
+        if parsers === nothing
+            schema_fields = _parse_schema(page)
+            names   = Tuple(f.name for f in schema_fields)
+            parsers = [_column_parser(f) for f in schema_fields]
+        end
+        rows = get(page, "rows", nothing)
+        if rows !== nothing
+            sizehint!(out, length(out) + length(rows))
             for row in rows
-                push!(out, _row_to_namedtuple(row, schema_fields))
+                push!(out, _row_to_namedtuple_compiled(row, names, parsers))
             end
         end
         token = get(page, "pageToken", nothing)

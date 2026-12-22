@@ -245,6 +245,58 @@ end
         end
     end
 
+    @testset "format=:columnar returns typed NamedTuple of Vectors (Tables.jl column table)" begin
+        port = free_port()
+        body = JSON.json(Dict(
+            "jobComplete" => true,
+            "jobReference" => Dict("projectId" => "proj", "jobId" => "job-col"),
+            "schema" => Dict("fields" => [
+                Dict("name" => "id",   "type" => "INT64", "mode" => "REQUIRED"),
+                Dict("name" => "val",  "type" => "FLOAT64"),
+                Dict("name" => "tags", "type" => "STRING", "mode" => "REPEATED"),
+                Dict("name" => "rec",  "type" => "RECORD", "fields" => [
+                    Dict("name" => "city", "type" => "STRING"),
+                ]),
+            ]),
+            "rows" => [
+                Dict("f" => [
+                    Dict("v" => "10"),
+                    Dict("v" => "1.5"),
+                    Dict("v" => [Dict("v" => "a"), Dict("v" => "b")]),
+                    Dict("v" => Dict("f" => [Dict("v" => "Tokyo")])),
+                ]),
+                Dict("f" => [
+                    Dict("v" => "20"),
+                    Dict("v" => nothing),
+                    Dict("v" => Any[]),
+                    Dict("v" => nothing),
+                ]),
+            ],
+        ))
+        server = HTTP.serve!(port) do _req
+            HTTP.Response(200, ["Content-Type" => "application/json"], body)
+        end
+        try
+            client = BQClient("proj", nothing, "http://127.0.0.1:$port", true, "US")
+            cols = query(client, "SELECT * FROM t"; format=:columnar)
+            @test cols isa NamedTuple
+            @test cols.id isa Vector{Int64}
+            @test cols.id == [10, 20]
+            @test cols.val isa Vector{Union{Float64, Missing}}
+            @test cols.val[1] == 1.5
+            @test cols.val[2] === missing
+            @test cols.tags == [["a", "b"], String[]]
+            @test cols.rec[1] == (city = "Tokyo",)
+            @test cols.rec[2] === missing
+            # Directly consumable as a Tables.jl column table
+            @test Tables.istable(cols)
+            @test Tables.columnaccess(cols)
+            @test Tables.rowcount(cols) == 2
+        finally
+            close(server)
+        end
+    end
+
     # ── query parameters: serialization helpers ──────────────
     @testset "_bq_param_type / _bq_param_value mapping" begin
         pt = GoogleBigQuery._bq_param_type
