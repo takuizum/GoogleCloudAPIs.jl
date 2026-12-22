@@ -22,8 +22,8 @@ struct PagedIterator{F}
     fetch_page::F
 end
 
-struct PagedIteratorState
-    current_page::AbstractPage
+struct PagedIteratorState{P <: AbstractPage}
+    current_page::P
     item_index::Int
 end
 

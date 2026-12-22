@@ -37,18 +37,21 @@ function resolve_endpoint(; emulator_host::AbstractString="",
 end
 
 """
-    service_request(method, endpoint, path; query, body, content_type, sign!, idempotent, kwargs...)
+    service_request(method, endpoint, path; query, body, content_type, sign!, idempotent, config, kwargs...)
 
 Build `"\$endpoint/\$path"` (URL-encoding `query` when present), attach a
 `Content-Type` header when `content_type` is given, and delegate to
-[`do_request_with_retry`](@ref). Extra `kwargs` are forwarded to the underlying
-`HTTP.request` (e.g. `response_stream` for streaming downloads).
+[`do_request_with_retry`](@ref). Extra `kwargs` are forwarded to
+`do_request_with_retry` and the underlying `HTTP.request` (e.g. `config` for a
+custom [`RetryConfig`](@ref), `readtimeout`, `connect_timeout`, or
+`response_stream` for streaming downloads).
 """
 function service_request(method::AbstractString, endpoint::AbstractString,
                          path::AbstractString;
                          query=nothing, body=nothing,
                          content_type::Union{AbstractString, Nothing}=nothing,
-                         sign! = nothing, idempotent::Bool=false, kwargs...)
+                         sign! = nothing, idempotent::Bool=false,
+                         config::RetryConfig=RetryConfig(), kwargs...)
     url = "$(endpoint)/$(path)"
     if query !== nothing && !isempty(query)
         url *= "?" * URIs.escapeuri(query)
@@ -57,5 +60,6 @@ function service_request(method::AbstractString, endpoint::AbstractString,
     content_type !== nothing && push!(headers, "Content-Type" => String(content_type))
     payload = body === nothing ? "" : body
     return do_request_with_retry(String(method), url, headers, payload;
-                                 sign! = sign!, idempotent=idempotent, kwargs...)
+                                 config=config, sign! = sign!,
+                                 idempotent=idempotent, kwargs...)
 end

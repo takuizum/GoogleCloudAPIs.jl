@@ -7,7 +7,10 @@ Extract a human-readable message from a Google Cloud API error response without
 leaking the raw payload. Handles the standard REST error envelope
 `{"error":{"code":…,"message":…,"status":…}}`.
 """
-function _parse_api_error_body(body::Union{String, AbstractVector{UInt8}}, status::Integer)
+function _parse_api_error_body(body, status::Integer)
+    if !(body isa Union{String, AbstractVector{UInt8}})
+        return "status=$status"
+    end
     body_str = body isa String ? body : String(copy(body))
     try
         j = JSON.parse(body_str)
