@@ -221,6 +221,109 @@ end
         end
     end
 
+    # ── Issue #54: resumable upload, preconditions, object ops, range & list_objects ──
+    @testset "upload_object_resumable chunks IO and reassembles (mock server)" begin
+        port = free_port()
+        accum = UInt8[]
+        ranges = String[]
+        server = HTTP.serve!(port) do req
+            if req.method == "POST"
+                return HTTP.Response(200, ["Location" => "http://127.0.0.1:$port/upload-session/1"], "")
+            elseif req.method == "PUT"
+                cr = HTTP.header(req, "Content-Range", "")
+                push!(ranges, cr)
+                append!(accum, req.body)
+                if !endswith(cr, "/*")
+                    return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                         object_json(; bucket="bkt", name="big.bin", size=string(length(accum))))
+                end
+                return HTTP.Response(308, "")
+            end
+            return HTTP.Response(404, "")
+        end
+        try
+            client = GoogleCloudStorage.Client("proj", nothing, "http://127.0.0.1:$port", true)
+            payload = Vector{UInt8}("0123456789ABCDEF")
+            obj = upload_object_resumable(client, "bkt", "big.bin", IOBuffer(payload); chunk_size=6)
+            @test obj.name == "big.bin"
+            @test obj.size == length(payload)
+            @test accum == payload
+            @test length(ranges) == 3
+            @test ranges[1] == "bytes 0-5/*"
+            @test ranges[2] == "bytes 6-11/*"
+            @test ranges[3] == "bytes 12-15/16"
+        finally
+            close(server)
+        end
+    end
+
+    @testset "object_exists, range download, preconditions, copy/compose/patch, list_objects options" begin
+        port = free_port()
+        seen_targets = String[]
+        seen_range = Ref("")
+        rewrite_calls = Ref(0)
+        server = HTTP.serve!(port) do req
+            push!(seen_targets, "$(req.method) $(req.target)")
+            if req.method == "GET" && occursin("/o/missing.txt", req.target)
+                return HTTP.Response(404, "")
+            elseif req.method == "GET" && occursin("alt=media", req.target)
+                seen_range[] = HTTP.header(req, "Range", "")
+                return HTTP.Response(206, "PART")
+            elseif req.method == "GET" && occursin("/o/exists.txt", req.target)
+                return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                     object_json(; bucket="bkt", name="exists.txt"))
+            elseif req.method == "GET" && occursin("/storage/v1/b/bkt/o", req.target)
+                return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                     JSON.json(Dict("items" => Any[])))
+            elseif req.method == "POST" && occursin("/rewriteTo/", req.target)
+                rewrite_calls[] += 1
+                if rewrite_calls[] == 1
+                    return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                         JSON.json(Dict("done" => false, "rewriteToken" => "rtok-1")))
+                end
+                return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                     JSON.json(Dict("done" => true, "resource" => JSON.parse(object_json(; bucket="dst", name="cp.txt")))))
+            elseif req.method == "POST" && occursin("/compose", req.target)
+                return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                     object_json(; bucket="bkt", name="joined.txt"))
+            elseif req.method == "PATCH"
+                return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                     object_json(; bucket="bkt", name="exists.txt", content_type="text/csv"))
+            elseif req.method == "DELETE"
+                return HTTP.Response(204, "")
+            end
+            return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                 object_json(; bucket="bkt", name="x"))
+        end
+        try
+            client = GoogleCloudStorage.Client("proj", nothing, "http://127.0.0.1:$port", true)
+            @test object_exists(client, "bkt", "exists.txt") === true
+            @test object_exists(client, "bkt", "missing.txt") === false
+
+            part = download_object(client, "bkt", "exists.txt"; range="bytes=0-3")
+            @test String(part) == "PART"
+            @test seen_range[] == "bytes=0-3"
+
+            cp = copy_object(client, "bkt", "a.txt", "dst", "cp.txt"; if_generation_match=0)
+            @test cp.bucket == "dst" && cp.name == "cp.txt"
+            @test rewrite_calls[] == 2
+
+            joined = compose_objects(client, "bkt", ["p1", "p2"], "joined.txt"; content_type="text/plain")
+            @test joined.name == "joined.txt"
+
+            patched = patch_object(client, "bkt", "exists.txt", Dict("contentType" => "text/csv"); if_metageneration_match=1)
+            @test patched.content_type == "text/csv"
+
+            delete_object(client, "bkt", "exists.txt"; if_generation_match=42)
+            @test any(t -> startswith(t, "DELETE ") && occursin("ifGenerationMatch=42", t), seen_targets)
+
+            collect(list_objects(client, "bkt"; prefix="dir/", delimiter="/", fields="nextPageToken,items(name)", max_results=50))
+            @test any(t -> occursin("delimiter=%2F", t) && occursin("maxResults=50", t) && occursin("fields=", t), seen_targets)
+        finally
+            close(server)
+        end
+    end
+
     # ── create_bucket via mock server ────────────────────────
     @testset "create_bucket (mock server)" begin
         port = free_port()
