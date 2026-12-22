@@ -895,4 +895,110 @@ GoogleAuth.get_token(::StubCredentials) = Token("stub-access-token", 3600, "Bear
         @test occursin("500", msg)
         @test length(msg) < 300  # truncated
     end
+
+    # ── Issue #49: quota_project_id, x-goog-user-project, CLOUDSDK_CONFIG, impersonated ADC, default_project_id ──
+    @testset "quota_project_id & x-goog-user-project in make_signer" begin
+        uc = UserCredentials(Dict(
+            "type"             => "authorized_user",
+            "client_id"        => "cid",
+            "client_secret"    => "csec",
+            "refresh_token"    => "rt",
+            "quota_project_id" => "my-quota-proj",
+        ))
+        @test quota_project_id(uc) == "my-quota-proj"
+        @test quota_project_id(CachedCredentials(uc)) == "my-quota-proj"
+
+        # Without quota_project_id
+        uc_no_qp = UserCredentials("cid", "csec", "rt", "authorized_user")
+        @test quota_project_id(uc_no_qp) === nothing
+
+        # Signer injects x-goog-user-project when quota_project_id is set
+        imp = ImpersonatedCredentials(StubCredentials(), "sa@p.iam", ["scope"];
+                                      quota_project_id="imp-quota-proj")
+        @test quota_project_id(imp) == "imp-quota-proj"
+        @test quota_project_id(with_scopes(imp, ["other"])) == "imp-quota-proj"
+
+        # Stub credentials with a custom quota_project_id method to test make_signer without HTTP
+        struct QuotaStubCreds <: Credentials end
+        GoogleAuth.get_token(::QuotaStubCreds) = Token("q-tok", 3600, "Bearer")
+        GoogleAuth.quota_project_id(::QuotaStubCreds) = "billing-proj-123"
+
+        signer = make_signer(QuotaStubCreds())
+        req = HTTP.Request("GET", "https://example.com/", Pair{String,String}[], UInt8[])
+        signer(req)
+        hdrs = Dict(lowercase(k) => v for (k, v) in req.headers)
+        @test hdrs["authorization"] == "Bearer q-tok"
+        @test hdrs["x-goog-user-project"] == "billing-proj-123"
+
+        # Does not duplicate x-goog-user-project if already present
+        req2 = HTTP.Request("GET", "https://example.com/",
+                            ["X-Goog-User-Project" => "explicit-proj"], UInt8[])
+        signer(req2)
+        qp_headers = [v for (k, v) in req2.headers if lowercase(k) == "x-goog-user-project"]
+        @test qp_headers == ["explicit-proj"]
+    end
+
+    @testset "CLOUDSDK_CONFIG overrides well-known ADC path" begin
+        old = get(ENV, "CLOUDSDK_CONFIG", nothing)
+        ENV["CLOUDSDK_CONFIG"] = "/tmp/custom-gcloud-cfg"
+        try
+            @test GoogleAuth.get_well_known_file_path() ==
+                  joinpath("/tmp/custom-gcloud-cfg", "application_default_credentials.json")
+        finally
+            old === nothing ? delete!(ENV, "CLOUDSDK_CONFIG") : (ENV["CLOUDSDK_CONFIG"] = old)
+        end
+    end
+
+    @testset "ADC dispatches impersonated_service_account JSON" begin
+        mktempdir() do dir
+            adc = joinpath(dir, "adc.json")
+            write(adc, JSON.json(Dict(
+                "type" => "impersonated_service_account",
+                "service_account_impersonation_url" =>
+                    "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/worker@proj.iam.gserviceaccount.com:generateAccessToken",
+                "quota_project_id" => "imp-qp",
+                "source_credentials" => Dict(
+                    "type"          => "authorized_user",
+                    "client_id"     => "cid",
+                    "client_secret" => "csec",
+                    "refresh_token" => "rt",
+                ),
+            )))
+            creds = GoogleAuth.load_credentials_from_file(adc)
+            @test creds isa ImpersonatedCredentials
+            @test creds.target_principal == "worker@proj.iam.gserviceaccount.com"
+            @test creds.source isa UserCredentials
+            @test quota_project_id(creds) == "imp-qp"
+        end
+    end
+
+    @testset "default_project_id resolution order" begin
+        old_gcp = get(ENV, "GOOGLE_CLOUD_PROJECT", nothing)
+        old_gc  = get(ENV, "GCLOUD_PROJECT", nothing)
+        try
+            delete!(ENV, "GOOGLE_CLOUD_PROJECT")
+            delete!(ENV, "GCLOUD_PROJECT")
+
+            sa = ServiceAccountCredentials("sa-proj", "sa@p.iam", "k", "pk", "https://token/")
+            @test default_project_id(sa) == "sa-proj"
+            @test default_project_id(CachedCredentials(sa)) == "sa-proj"
+
+            uc = UserCredentials(Dict(
+                "type" => "authorized_user", "client_id" => "c",
+                "client_secret" => "s", "refresh_token" => "r",
+                "quota_project_id" => "qp-proj",
+            ))
+            @test default_project_id(uc) == "qp-proj"
+
+            # Env var takes precedence over credentials
+            ENV["GCLOUD_PROJECT"] = "gcloud-env-proj"
+            @test default_project_id(sa) == "gcloud-env-proj"
+
+            ENV["GOOGLE_CLOUD_PROJECT"] = "gcp-env-proj"
+            @test default_project_id(sa) == "gcp-env-proj"
+        finally
+            old_gcp === nothing ? delete!(ENV, "GOOGLE_CLOUD_PROJECT") : (ENV["GOOGLE_CLOUD_PROJECT"] = old_gcp)
+            old_gc  === nothing ? delete!(ENV, "GCLOUD_PROJECT")       : (ENV["GCLOUD_PROJECT"] = old_gc)
+        end
+    end
 end

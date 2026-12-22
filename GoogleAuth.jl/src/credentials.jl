@@ -107,6 +107,12 @@ with_scopes(c::ServiceAccountCredentials, scopes::AbstractVector{<:AbstractStrin
     ServiceAccountCredentials(c.project_id, c.client_email, c.private_key_id,
                               c.private_key, c.token_uri, scopes)
 
+function _extract_quota_project_id(d::AbstractDict)
+    q = get(d, "quota_project_id", nothing)
+    (q === nothing || isempty(String(q))) && return nothing
+    return String(q)
+end
+
 """
 User Credentials (loaded from `gcloud auth application-default login`).
 """
@@ -115,14 +121,20 @@ struct UserCredentials <: Credentials
     client_secret::String
     refresh_token::String
     type::String
+    quota_project_id::Union{String, Nothing}
 end
+
+UserCredentials(client_id, client_secret, refresh_token, type) =
+    UserCredentials(String(client_id), String(client_secret),
+                    String(refresh_token), String(type), nothing)
 
 function UserCredentials(d::AbstractDict)
     return UserCredentials(
         String(d["client_id"]),
         String(d["client_secret"]),
         String(d["refresh_token"]),
-        String(get(d, "type", "authorized_user"))
+        String(get(d, "type", "authorized_user")),
+        _extract_quota_project_id(d),
     )
 end
 
@@ -240,16 +252,19 @@ struct ImpersonatedCredentials <: Credentials
     scopes::Vector{String}
     lifetime::Int
     _iam_base_url::String  # Overrideable for testing; production default is _IAM_CREDENTIALS_BASE
+    quota_project_id::Union{String, Nothing}
 
     function ImpersonatedCredentials(source::Credentials,
                                      target_principal::AbstractString,
                                      scopes::AbstractVector{<:AbstractString};
                                      lifetime::Int=3600,
-                                     _iam_base_url::AbstractString=_IAM_CREDENTIALS_BASE)
+                                     _iam_base_url::AbstractString=_IAM_CREDENTIALS_BASE,
+                                     quota_project_id::Union{AbstractString, Nothing}=nothing)
         1 <= lifetime <= 3600 ||
             throw(ArgumentError("lifetime must be between 1 and 3600 seconds"))
+        qp = (quota_project_id === nothing || isempty(quota_project_id)) ? nothing : String(quota_project_id)
         new(source, String(target_principal), collect(String, scopes),
-            lifetime, String(_iam_base_url))
+            lifetime, String(_iam_base_url), qp)
     end
 end
 
@@ -260,7 +275,8 @@ end
 
 with_scopes(c::ImpersonatedCredentials, scopes::AbstractVector{<:AbstractString}) =
     ImpersonatedCredentials(c.source, c.target_principal, scopes;
-                            lifetime=c.lifetime, _iam_base_url=c._iam_base_url)
+                            lifetime=c.lifetime, _iam_base_url=c._iam_base_url,
+                            quota_project_id=c.quota_project_id)
 
 """
     _generate_access_token(url, bearer, scopes, lifetime) -> Token
@@ -353,10 +369,22 @@ function authorization_header(creds::Credentials)
 end
 
 """
+    quota_project_id(creds::Credentials) -> Union{String, Nothing}
+
+Return the quota project ID associated with `creds` (e.g. from
+`application_default_credentials.json`), or `nothing` if none is set.
+"""
+quota_project_id(::Credentials) = nothing
+quota_project_id(c::UserCredentials) = c.quota_project_id
+quota_project_id(c::ImpersonatedCredentials) = c.quota_project_id
+quota_project_id(c::CachedCredentials) = quota_project_id(c.inner)
+
+"""
     make_signer(creds; is_emulator=false) -> Union{Function, Nothing}
 
 Return a `sign!` closure `(::HTTP.Request) -> Nothing` that pushes a fresh
-`Authorization` header onto each request, suitable for
+`Authorization` header (and `x-goog-user-project` when `quota_project_id(creds)`
+is set) onto each request, suitable for
 `GoogleApiCore.do_request_with_retry`/`service_request`. Returns `nothing` when
 no authentication is needed — i.e. `creds === nothing` or `is_emulator=true` —
 which the retry layer treats as "send unsigned".
@@ -366,5 +394,13 @@ The closure calls [`authorization_header`](@ref) on every invocation, so a
 """
 function make_signer(creds::Union{Credentials, Nothing}; is_emulator::Bool=false)
     (is_emulator || creds === nothing) && return nothing
-    return req -> push!(req.headers, authorization_header(creds))
+    qp = quota_project_id(creds)
+    return function (req)
+        push!(req.headers, authorization_header(creds))
+        if qp !== nothing && !isempty(qp) &&
+           !any(h -> lowercase(first(h)) == "x-goog-user-project", req.headers)
+            push!(req.headers, "x-goog-user-project" => qp)
+        end
+        return nothing
+    end
 end

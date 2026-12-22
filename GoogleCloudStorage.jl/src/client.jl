@@ -1,10 +1,12 @@
 """
-    Client(project_id; creds=nothing, endpoint=nothing)
+    Client(project_id=nothing; creds=nothing, endpoint=nothing)
 
 A Google Cloud Storage JSON API client.
 
-If `STORAGE_EMULATOR_HOST` is set in the environment and `endpoint` is not
-provided, the client targets the emulator with no authentication.
+If `project_id` is omitted, it is resolved automatically via
+`GoogleAuth.default_project_id(creds)`. If `STORAGE_EMULATOR_HOST` is set in
+the environment and `endpoint` is not provided, the client targets the emulator
+with no authentication.
 """
 struct Client
     project_id::String
@@ -13,7 +15,7 @@ struct Client
     is_emulator::Bool
 end
 
-function Client(project_id::String;
+function Client(project_id::Union{AbstractString, Nothing}=nothing;
                 creds::Union{GoogleAuth.Credentials, Nothing}=nothing,
                 endpoint::Union{String, Nothing}=nothing)
     ep, is_emu = GoogleApiCore.resolve_endpoint(;
@@ -21,7 +23,10 @@ function Client(project_id::String;
         explicit      = endpoint,
         production    = "https://storage.googleapis.com")
     resolved = is_emu ? nothing : (creds === nothing ? GoogleAuth.get_application_default() : creds)
-    return Client(project_id, resolved, ep, is_emu)
+    pid = project_id !== nothing ? String(project_id) : GoogleAuth.default_project_id(resolved)
+    pid === nothing && throw(ArgumentError(
+        "Could not determine project_id; pass it explicitly or set GOOGLE_CLOUD_PROJECT"))
+    return Client(pid, resolved, ep, is_emu)
 end
 
 function _request(client::Client, method::String, path::AbstractString;
