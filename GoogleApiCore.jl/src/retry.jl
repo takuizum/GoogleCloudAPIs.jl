@@ -117,14 +117,7 @@ function do_request_with_retry(method::String, url::String, headers=[], body="";
         # A consumed IO body cannot be replayed, so never retry those.
         retryable = !is_io_body && should_retry(method, resp.status; idempotent=idempotent)
         if attempt >= config.max_attempts || !retryable
-            if resp.status == 401 || resp.status == 403
-                throw(AuthError(_parse_api_error_body(resp.body, resp.status)))
-            elseif resp.status == 404
-                throw(NotFoundError(url))
-            elseif resp.status >= 400
-                throw(GoogleAPIError(resp.status, _parse_api_error_body(resp.body, resp.status)))
-            end
-            return resp
+            return _throw_for_status(resp, url)
         end
 
         retry_after = HTTP.header(resp, "Retry-After", "")
