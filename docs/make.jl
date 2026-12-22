@@ -16,7 +16,7 @@ makedocs(
     format   = Documenter.HTML(
         prettyurls        = get(ENV, "CI", nothing) == "true",
         repolink          = "https://github.com/takuizum/GoogleCloudAPIs.jl",
-        inventory_version = "0.1.0",
+        inventory_version = "0.2.0",
     ),
     modules  = [GoogleAuth, GoogleApiCore, GoogleCloudStorage, GoogleBigQuery, GoogleCloudPubSub],
     checkdocs = :none,

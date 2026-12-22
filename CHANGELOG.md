@@ -27,6 +27,7 @@ This is a monorepo of independently versioned packages
   (`external_account`) with file- and url-sourced subject tokens, STS token
   exchange, and optional service-account impersonation. ADC now dispatches
   `external_account` JSON automatically, enabling keyless GitHub Actions → GCP.
+- Added `make_signer`, shared request-signing helper used by service clients.
 
 ### GoogleBigQuery
 - **Renamed from `BigQuery` to `GoogleBigQuery`** (UUID and all exported names
@@ -44,8 +45,9 @@ This is a monorepo of independently versioned packages
   objects no longer have to be buffered fully in memory.
 
 ### GoogleCloudPubSub
-- No package-level changes; picks up the `GoogleApiCore` client-plumbing
-  refactor transitively.
+- `pull` and `acknowledge` now opt into 429/5xx retry (`idempotent=true`);
+  `publish` remains non-retried to avoid duplicate messages.
+- Picks up the `GoogleApiCore` / `GoogleAuth` client-plumbing refactor.
 
 ### Compatibility
 - All packages widened JSON compat to `"0.21, 1"`.

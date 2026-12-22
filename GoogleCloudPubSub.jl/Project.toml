@@ -21,8 +21,8 @@ test = ["Test", "Aqua", "Sockets"]
 [compat]
 julia = "1.10"
 Base64 = "1"
-GoogleApiCore = "0.1, 0.2"
-GoogleAuth = "0.1, 0.2"
+GoogleApiCore = "0.2"
+GoogleAuth = "0.2"
 HTTP = "1, 2"
 JSON = "0.21, 1"
 Sockets = "1"
