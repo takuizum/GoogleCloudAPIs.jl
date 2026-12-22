@@ -8,7 +8,9 @@ export RetryConfig, do_request_with_retry
 export PagedIterator, AbstractPage, get_items, get_next_token
 export Discovery
 export LROperation, wait_for_operation, cancel_operation, LROClient
-export GoogleAPIError, AuthError, NotFoundError, TimeoutError
+export AbstractGoogleAPIError
+export GoogleAPIError, AuthError, PermissionDeniedError, NotFoundError
+export ConflictError, PreconditionFailedError, RateLimitError, TimeoutError
 export resolve_endpoint, service_request
 
 include("exceptions.jl")

@@ -365,4 +365,23 @@ get_next_token(::SzPage) = nothing
         @test !op.done
         @test op._task === nothing
     end
+
+    # ── Issue #52: refined error hierarchy ──────────────────
+    @testset "HTTP error status mapping & AbstractGoogleAPIError hierarchy" begin
+        cfg = RetryConfig(initial_delay=0.0, max_attempts=1)
+        for (code, EType) in [
+            (401, AuthError),
+            (403, PermissionDeniedError),
+            (404, NotFoundError),
+            (409, ConflictError),
+            (412, PreconditionFailedError),
+            (429, RateLimitError),
+            (500, GoogleAPIError),
+        ]
+            @test EType <: AbstractGoogleAPIError
+            with_mock_server([code], ["""{"error":{"code":$code,"message":"err $code"}}"""]) do url
+                @test_throws EType do_request_with_retry("GET", url, [], ""; config=cfg)
+            end
+        end
+    end
 end

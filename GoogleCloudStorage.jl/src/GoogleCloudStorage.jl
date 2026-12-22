@@ -7,7 +7,7 @@ using URIs
 import GoogleAuth
 import GoogleApiCore
 
-export Client, Bucket, Object
+export GCSClient, Client, Bucket, Object
 export list_buckets, get_bucket, create_bucket, delete_bucket
 export list_objects, get_object, download_object, upload_object, delete_object
 

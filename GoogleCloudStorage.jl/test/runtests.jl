@@ -221,6 +221,14 @@ end
         end
     end
 
+    @testset "GCSClient is canonical alias for Client (Issue #52)" begin
+        @test GCSClient === GoogleCloudStorage.Client
+        c = GCSClient("proj"; endpoint="http://127.0.0.1:4443")
+        @test c isa GCSClient
+        @test c isa GoogleCloudStorage.Client
+        @test c.project_id == "proj"
+    end
+
     # ── create_bucket via mock server ────────────────────────
     @testset "create_bucket (mock server)" begin
         port = free_port()
