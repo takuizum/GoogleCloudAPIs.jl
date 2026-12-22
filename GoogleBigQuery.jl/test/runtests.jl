@@ -245,6 +245,164 @@ end
         end
     end
 
+    # ── Issue #53: dry_run, job controls, query_pages, load & streaming insert ──
+    @testset "dry_run estimates total_bytes_processed" begin
+        seen = Ref{Dict{String, Any}}()
+        port = free_port()
+        server = HTTP.serve!(port) do req
+            seen[] = JSON.parse(String(req.body))
+            HTTP.Response(200, ["Content-Type" => "application/json"], JSON.json(Dict(
+                "jobReference" => Dict("projectId" => "proj", "jobId" => "dry-1", "location" => "US"),
+                "status" => Dict("state" => "DONE"),
+                "statistics" => Dict(
+                    "totalBytesProcessed" => "1048576",
+                    "query" => Dict("totalBytesProcessed" => "1048576", "totalBytesBilled" => "0", "cacheHit" => false),
+                ),
+            )))
+        end
+        try
+            client = BQClient("proj", nothing, "http://127.0.0.1:$port", true, "US")
+            job = dry_run(client, "SELECT * FROM ds.tbl WHERE x > @v"; params=Dict("v" => 5))
+            @test job isa BQJob
+            @test job.job_id == "dry-1"
+            @test job.state == "DONE"
+            @test job.total_bytes_processed == 1_048_576
+            @test seen[]["configuration"]["dryRun"] === true
+            @test seen[]["configuration"]["query"]["parameterMode"] == "NAMED"
+        finally
+            close(server)
+        end
+    end
+
+    @testset "query with maximum_bytes_billed and destination_table" begin
+        seen_bodies = Dict{String, Any}[]
+        port = free_port()
+        server = HTTP.serve!(port) do req
+            if req.method == "POST" && occursin("/jobs", req.target)
+                push!(seen_bodies, JSON.parse(String(req.body)))
+                return HTTP.Response(200, ["Content-Type" => "application/json"], JSON.json(Dict(
+                    "jobReference" => Dict("projectId" => "proj", "jobId" => "dest-job", "location" => "US"),
+                    "status" => Dict("state" => "RUNNING"),
+                )))
+            elseif req.method == "GET" && occursin("/jobs/dest-job", req.target)
+                return HTTP.Response(200, ["Content-Type" => "application/json"], JSON.json(Dict(
+                    "jobReference" => Dict("projectId" => "proj", "jobId" => "dest-job", "location" => "US"),
+                    "status" => Dict("state" => "DONE"),
+                )))
+            else
+                return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                     bq_json_response(; rows=[[42, "ok"]], fields=[("n", "INT64"), ("s", "STRING")]))
+            end
+        end
+        try
+            client = BQClient("proj", nothing, "http://127.0.0.1:$port", true, "US")
+            rows = query(client, "SELECT 42 AS n, 'ok' AS s";
+                         maximum_bytes_billed=10_000_000,
+                         destination_table=("my_ds", "my_tbl"),
+                         write_disposition="WRITE_TRUNCATE")
+            @test length(rows) == 1
+            @test rows[1].n == 42
+            qcfg = seen_bodies[1]["configuration"]["query"]
+            @test qcfg["maximumBytesBilled"] == "10000000"
+            @test qcfg["destinationTable"]["datasetId"] == "my_ds"
+            @test qcfg["destinationTable"]["tableId"] == "my_tbl"
+            @test qcfg["writeDisposition"] == "WRITE_TRUNCATE"
+        finally
+            close(server)
+        end
+    end
+
+    @testset "query_pages yields pages lazily" begin
+        gets = Ref(0)
+        port = free_port()
+        server = HTTP.serve!(port) do req
+            if req.method == "POST"
+                return HTTP.Response(200, ["Content-Type" => "application/json"], JSON.json(Dict(
+                    "jobComplete" => true,
+                    "jobReference" => Dict("projectId" => "proj", "jobId" => "pg-job"),
+                    "schema" => Dict("fields" => [Dict("name" => "x", "type" => "INT64")]),
+                    "rows" => [Dict("f" => [Dict("v" => "1")]), Dict("f" => [Dict("v" => "2")])],
+                    "pageToken" => "tok-2",
+                )))
+            else
+                gets[] += 1
+                return HTTP.Response(200, ["Content-Type" => "application/json"], JSON.json(Dict(
+                    "jobComplete" => true,
+                    "jobReference" => Dict("projectId" => "proj", "jobId" => "pg-job"),
+                    "rows" => [Dict("f" => [Dict("v" => "3")])],
+                )))
+            end
+        end
+        try
+            client = BQClient("proj", nothing, "http://127.0.0.1:$port", true, "US")
+            iter = query_pages(client, "SELECT x FROM t"; max_results=2)
+            @test gets[] == 0  # second page not fetched yet
+            pages = collect(iter)
+            @test gets[] == 1
+            @test length(pages) == 2
+            @test [r.x for r in pages[1]] == [1, 2]
+            @test [r.x for r in pages[2]] == [3]
+        finally
+            close(server)
+        end
+    end
+
+    @testset "insert_rows streams Tables.jl rows to insertAll" begin
+        seen = Ref{Dict{String, Any}}()
+        port = free_port()
+        server = HTTP.serve!(port) do req
+            seen[] = JSON.parse(String(req.body))
+            HTTP.Response(200, ["Content-Type" => "application/json"], "{}")
+        end
+        try
+            client = BQClient("proj", nothing, "http://127.0.0.1:$port", true, "US")
+            tbl = [(id = 1, name = "Alice", d = Date(2026, 1, 2)),
+                   (id = 2, name = missing, d = Date(2026, 1, 3))]
+            errs = insert_rows(client, "ds", "tbl", tbl; row_ids=["r1", "r2"])
+            @test isempty(errs)
+            @test length(seen[]["rows"]) == 2
+            @test seen[]["rows"][1]["insertId"] == "r1"
+            @test seen[]["rows"][1]["json"]["name"] == "Alice"
+            @test seen[]["rows"][1]["json"]["d"] == "2026-01-02"
+            @test seen[]["rows"][2]["json"]["name"] === nothing
+        finally
+            close(server)
+        end
+    end
+
+    @testset "load_table_from_uri and load_table (mock server)" begin
+        seen_reqs = Tuple{String, String, String}[]
+        port = free_port()
+        server = HTTP.serve!(port) do req
+            push!(seen_reqs, (req.method, req.target, String(req.body)))
+            if req.method == "POST"
+                return HTTP.Response(200, ["Content-Type" => "application/json"], JSON.json(Dict(
+                    "jobReference" => Dict("projectId" => "proj", "jobId" => "load-1", "location" => "US"),
+                    "status" => Dict("state" => "DONE"),
+                )))
+            end
+            return HTTP.Response(200, ["Content-Type" => "application/json"], "{}")
+        end
+        try
+            client = BQClient("proj", nothing, "http://127.0.0.1:$port", true, "US")
+            j1 = load_table_from_uri(client, "gs://bkt/data/*.parquet", "ds", "tbl";
+                                     source_format="PARQUET", write_disposition="WRITE_TRUNCATE")
+            @test j1.job_id == "load-1"
+            @test j1.state == "DONE"
+            payload1 = JSON.parse(seen_reqs[1][3])
+            @test payload1["configuration"]["load"]["sourceUris"] == ["gs://bkt/data/*.parquet"]
+            @test payload1["configuration"]["load"]["sourceFormat"] == "PARQUET"
+
+            j2 = load_table(client, "ds", "tbl", [(a = 1, b = "hi"), (a = 2, b = "bye")])
+            @test j2.job_id == "load-1"
+            @test occursin("uploadType=multipart", seen_reqs[2][2])
+            @test occursin("NEWLINE_DELIMITED_JSON", seen_reqs[2][3])
+            @test occursin("\"hi\"", seen_reqs[2][3])
+        finally
+            close(server)
+        end
+    end
+
     # ── query parameters: serialization helpers ──────────────
     @testset "_bq_param_type / _bq_param_value mapping" begin
         pt = GoogleBigQuery._bq_param_type
