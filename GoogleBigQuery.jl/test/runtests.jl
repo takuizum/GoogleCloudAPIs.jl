@@ -245,6 +245,32 @@ end
         end
     end
 
+    @testset "export_query_to_gcs builds EXPORT DATA SQL (mock server)" begin
+        seen_sql = Ref("")
+        port = free_port()
+        server = HTTP.serve!(port) do req
+            doc = JSON.parse(String(req.body))
+            seen_sql[] = String(doc["query"])
+            HTTP.Response(200, ["Content-Type" => "application/json"], JSON.json(Dict(
+                "jobComplete" => true,
+                "jobReference" => Dict("projectId" => "proj", "jobId" => "exp-1"),
+            )))
+        end
+        try
+            client = BQClient("proj", nothing, "http://127.0.0.1:$port", true, "US")
+            export_query_to_gcs(client, "SELECT * FROM ds.tbl", "gs://bkt/out/*.parquet";
+                                format="PARQUET", compression="SNAPPY", overwrite=true)
+            @test startswith(seen_sql[], "EXPORT DATA OPTIONS(")
+            @test occursin("uri='gs://bkt/out/*.parquet'", seen_sql[])
+            @test occursin("format='PARQUET'", seen_sql[])
+            @test occursin("compression='SNAPPY'", seen_sql[])
+            @test occursin("overwrite=true", seen_sql[])
+            @test endswith(seen_sql[], "AS SELECT * FROM ds.tbl")
+        finally
+            close(server)
+        end
+    end
+
     # ── query parameters: serialization helpers ──────────────
     @testset "_bq_param_type / _bq_param_value mapping" begin
         pt = GoogleBigQuery._bq_param_type

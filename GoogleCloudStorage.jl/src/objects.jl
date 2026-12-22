@@ -93,6 +93,112 @@ function download_object(client::Client, bucket::AbstractString, name::AbstractS
 end
 
 """
+    download_object_parallel(client, bucket, name;
+                             chunk_size=16*1024*1024, concurrency=4) -> Vector{UInt8}
+    download_object_parallel(client, bucket, name, dest_path::AbstractString;
+                             chunk_size=16*1024*1024, concurrency=4) -> Nothing
+
+Download a large object concurrently using HTTP `Range` requests across up to
+`concurrency` parallel tasks. Falls back to a single-stream download when the
+object is smaller than or equal to `chunk_size`.
+"""
+function download_object_parallel(client::Client, bucket::AbstractString, name::AbstractString;
+                                  chunk_size::Int=16 * 1024 * 1024,
+                                  concurrency::Int=4)
+    chunk_size > 0  || throw(ArgumentError("chunk_size must be positive"))
+    concurrency > 0 || throw(ArgumentError("concurrency must be positive"))
+
+    meta = get_object(client, bucket, name)
+    total = meta.size
+    total == 0 && return UInt8[]
+    total <= chunk_size && return download_object(client, bucket, name)
+
+    path = "storage/v1/b/$(URIs.escapeuri(bucket))/o/$(URIs.escapeuri(name))"
+    url = "$(client.endpoint)/$(path)?alt=media"
+    signer = GoogleAuth.make_signer(client.creds; is_emulator=client.is_emulator)
+
+    ranges = Tuple{Int, Int}[]
+    pos = 0
+    while pos < total
+        stop = min(pos + chunk_size - 1, total - 1)
+        push!(ranges, (pos, stop))
+        pos = stop + 1
+    end
+
+    out = Vector{UInt8}(undef, total)
+    sem = Base.Semaphore(concurrency)
+    tasks = map(ranges) do (start_b, stop_b)
+        Threads.@spawn begin
+            Base.acquire(sem)
+            try
+                hdrs = Pair{String, String}["Range" => "bytes=$(start_b)-$(stop_b)"]
+                resp = GoogleApiCore.do_request_with_retry("GET", url, hdrs, ""; sign! = signer)
+                copyto!(out, start_b + 1, resp.body, 1, length(resp.body))
+            finally
+                Base.release(sem)
+            end
+        end
+    end
+    for t in tasks
+        wait(t)
+    end
+    return out
+end
+
+function download_object_parallel(client::Client, bucket::AbstractString,
+                                  name::AbstractString, dest_path::AbstractString;
+                                  chunk_size::Int=16 * 1024 * 1024,
+                                  concurrency::Int=4)
+    chunk_size > 0  || throw(ArgumentError("chunk_size must be positive"))
+    concurrency > 0 || throw(ArgumentError("concurrency must be positive"))
+
+    meta = get_object(client, bucket, name)
+    total = meta.size
+    if total <= chunk_size
+        open(dest_path, "w") do io
+            total > 0 && download_object(client, bucket, name, io)
+        end
+        return nothing
+    end
+
+    path = "storage/v1/b/$(URIs.escapeuri(bucket))/o/$(URIs.escapeuri(name))"
+    url = "$(client.endpoint)/$(path)?alt=media"
+    signer = GoogleAuth.make_signer(client.creds; is_emulator=client.is_emulator)
+
+    ranges = Tuple{Int, Int}[]
+    pos = 0
+    while pos < total
+        stop = min(pos + chunk_size - 1, total - 1)
+        push!(ranges, (pos, stop))
+        pos = stop + 1
+    end
+
+    io_lock = ReentrantLock()
+    sem = Base.Semaphore(concurrency)
+    open(dest_path, "w+") do io
+        tasks = map(ranges) do (start_b, stop_b)
+            Threads.@spawn begin
+                Base.acquire(sem)
+                try
+                    hdrs = Pair{String, String}["Range" => "bytes=$(start_b)-$(stop_b)"]
+                    resp = GoogleApiCore.do_request_with_retry("GET", url, hdrs, ""; sign! = signer)
+                    Base.@lock io_lock begin
+                        seek(io, start_b)
+                        write(io, resp.body)
+                    end
+                finally
+                    Base.release(sem)
+                end
+            end
+        end
+        for t in tasks
+            wait(t)
+        end
+    end
+    return nothing
+end
+
+"""
     upload_object(client, bucket, name, data; content_type="application/octet-stream") -> Object
 
 Simple (non-resumable) upload. `data` may be `Vector{UInt8}`, `AbstractString`,

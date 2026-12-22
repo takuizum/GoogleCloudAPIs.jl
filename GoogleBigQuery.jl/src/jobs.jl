@@ -148,3 +148,36 @@ function _parse_schema_fields(fields)
                     haskey(f, "fields") ? _parse_schema_fields(f["fields"]) : BQField[])
             for f in fields]
 end
+
+"""
+    export_query_to_gcs(client, sql, gcs_uri;
+                        format="PARQUET", compression=nothing,
+                        overwrite=true, params=nothing,
+                        poll_timeout=600.0)
+
+Export the result of `sql` directly to Google Cloud Storage using BigQuery's
+`EXPORT DATA` statement (e.g. `gs://my-bucket/export/*.parquet`).
+
+This provides a high-throughput REST-only path for extracting multi-gigabyte
+query results without streaming JSON rows through `jobs.getQueryResults`.
+"""
+function export_query_to_gcs(client::BQClient, sql::AbstractString,
+                             gcs_uri::AbstractString;
+                             format::AbstractString="PARQUET",
+                             compression::Union{AbstractString, Nothing}=nothing,
+                             overwrite::Bool=true,
+                             params::Union{AbstractDict, AbstractVector, Nothing}=nothing,
+                             poll_timeout::Real=600.0)
+    escaped_uri = replace(String(gcs_uri), "'" => "\\'")
+    fmt = uppercase(String(format))
+    opts = String[
+        "uri='$(escaped_uri)'",
+        "format='$(fmt)'",
+        "overwrite=$(overwrite ? "true" : "false")",
+    ]
+    if compression !== nothing
+        push!(opts, "compression='$(uppercase(String(compression)))'")
+    end
+    export_sql = "EXPORT DATA OPTIONS($(join(opts, ", "))) AS $(sql)"
+    return query(client, export_sql; params=params, poll_timeout=poll_timeout)
+end
