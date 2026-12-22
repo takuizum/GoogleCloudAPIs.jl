@@ -160,6 +160,41 @@ end
         end
     end
 
+    @testset "download_object_parallel fetches chunks concurrently (mock server)" begin
+        content = rand(UInt8, 25_000)
+        port = free_port()
+        range_hits = Threads.Atomic{Int}(0)
+        server = HTTP.serve!(port) do req
+            if !occursin("alt=media", req.target)
+                return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                     object_json(; bucket="bkt", name="par.bin", size=string(length(content))))
+            end
+            rh = HTTP.header(req, "Range", "")
+            m = match(r"^bytes=(\d+)-(\d+)$", rh)
+            if m !== nothing
+                Threads.atomic_add!(range_hits, 1)
+                a = parse(Int, m.captures[1]) + 1
+                b = parse(Int, m.captures[2]) + 1
+                return HTTP.Response(206, ["Content-Type" => "application/octet-stream"], content[a:b])
+            end
+            return HTTP.Response(200, ["Content-Type" => "application/octet-stream"], content)
+        end
+        try
+            client = GoogleCloudStorage.Client("proj", nothing, "http://127.0.0.1:$port", true)
+            got = download_object_parallel(client, "bkt", "par.bin"; chunk_size=8_000, concurrency=3)
+            @test got == content
+            @test range_hits[] == 4  # 8000 + 8000 + 8000 + 1000
+
+            mktempdir() do dir
+                dest = joinpath(dir, "out.bin")
+                download_object_parallel(client, "bkt", "par.bin", dest; chunk_size=8_000, concurrency=3)
+                @test read(dest) == content
+            end
+        finally
+            close(server)
+        end
+    end
+
     # ── upload_object via mock server (three data forms) ─────
     @testset "upload_object with Vector{UInt8} (mock server)" begin
         port = free_port()

@@ -895,4 +895,23 @@ GoogleAuth.get_token(::StubCredentials) = Token("stub-access-token", 3600, "Bear
         @test occursin("500", msg)
         @test length(msg) < 300  # truncated
     end
+
+    # ── Issue #56: thread-safety concurrency test ────────────
+    @testset "CachedCredentials is thread-safe under concurrent Tasks" begin
+        mutable struct CountingCreds <: Credentials
+            calls::Threads.Atomic{Int}
+        end
+        function GoogleAuth.get_token(c::CountingCreds)
+            Threads.atomic_add!(c.calls, 1)
+            sleep(0.05)
+            return Token("shared-tok", 3600, "Bearer")
+        end
+
+        inner = CountingCreds(Threads.Atomic{Int}(0))
+        cached = CachedCredentials(inner)
+        tasks = [Threads.@spawn get_token(cached) for _ in 1:16]
+        tokens = [fetch(t) for t in tasks]
+        @test inner.calls[] == 1
+        @test all(t -> t.access_token == "shared-tok", tokens)
+    end
 end

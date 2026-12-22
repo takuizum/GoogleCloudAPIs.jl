@@ -9,7 +9,7 @@ using JSON
 import GoogleAuth
 import GoogleApiCore
 
-export BQClient, query
+export BQClient, query, export_query_to_gcs
 export Dataset, list_datasets, get_dataset, create_dataset, delete_dataset
 export Table, TableFieldSchema, list_tables, get_table, create_table, delete_table
 
