@@ -196,6 +196,85 @@ get_token(::MockPSCreds) = GoogleAuth.Token("mock-ps-token", 3600, "Bearer")
         end
     end
 
+    # ── Issue #57: ordering keys, dead-letter policy, seek & snapshots ──
+    @testset "ordering_key on publish and pull (mock)" begin
+        port = free_port()
+        seen_pub = Ref{Dict{String, Any}}()
+        server = HTTP.serve!(port) do req
+            if occursin(":publish", req.target)
+                seen_pub[] = JSON.parse(String(req.body))
+                return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                     JSON.json(Dict("messageIds" => ["m-ord-1"])))
+            else
+                return HTTP.Response(200, ["Content-Type" => "application/json"], JSON.json(Dict(
+                    "receivedMessages" => [Dict(
+                        "ackId" => "ack-ord",
+                        "message" => Dict(
+                            "data" => Base64.base64encode("ordered"),
+                            "messageId" => "m-ord-1",
+                            "orderingKey" => "user-42",
+                        ),
+                    )],
+                )))
+            end
+        end
+        try
+            client = PubSubClient("p", nothing, "http://127.0.0.1:$port", true)
+            id = publish(client, "t", "ordered"; ordering_key="user-42")
+            @test id == "m-ord-1"
+            @test seen_pub[]["messages"][1]["orderingKey"] == "user-42"
+
+            msgs = pull(client, "s")
+            @test length(msgs) == 1
+            @test msgs[1].ordering_key == "user-42"
+        finally
+            close(server)
+        end
+    end
+
+    @testset "create_subscription with ordering & dead_letter_topic, seek & snapshots (mock)" begin
+        port = free_port()
+        seen = Tuple{String, String, String}[]
+        server = HTTP.serve!(port) do req
+            push!(seen, (req.method, req.target, String(req.body)))
+            if occursin("/snapshots/", req.target) && req.method == "PUT"
+                return HTTP.Response(200, ["Content-Type" => "application/json"],
+                                     JSON.json(Dict("name" => "projects/p/snapshots/snap-1")))
+            elseif occursin("/subscriptions/", req.target) && req.method == "PUT"
+                return HTTP.Response(200, ["Content-Type" => "application/json"], JSON.json(Dict(
+                    "name" => "projects/p/subscriptions/sub-dlq",
+                    "topic" => "projects/p/topics/t1",
+                )))
+            end
+            return HTTP.Response(200, ["Content-Type" => "application/json"], "{}")
+        end
+        try
+            client = PubSubClient("p", nothing, "http://127.0.0.1:$port", true)
+            @test_throws ArgumentError create_subscription(client, "s", "t1";
+                                                           dead_letter_topic="dlq", max_delivery_attempts=3)
+            sub = create_subscription(client, "sub-dlq", "t1";
+                                      enable_message_ordering=true,
+                                      dead_letter_topic="dlq-topic",
+                                      max_delivery_attempts=10)
+            @test sub.name == "projects/p/subscriptions/sub-dlq"
+            sub_body = JSON.parse(seen[1][3])
+            @test sub_body["enableMessageOrdering"] === true
+            @test sub_body["deadLetterPolicy"]["deadLetterTopic"] == "projects/p/topics/dlq-topic"
+            @test sub_body["deadLetterPolicy"]["maxDeliveryAttempts"] == 10
+
+            snap = create_snapshot(client, "snap-1", "sub-dlq")
+            @test snap == "projects/p/snapshots/snap-1"
+
+            @test_throws ArgumentError seek(client, "sub-dlq")
+            @test_throws ArgumentError seek(client, "sub-dlq"; time="2026-01-01T00:00:00Z", snapshot="snap-1")
+            @test seek(client, "sub-dlq"; snapshot="snap-1") === nothing
+            @test seek(client, "sub-dlq"; time="2026-01-01T00:00:00Z") === nothing
+            @test delete_snapshot(client, "snap-1") === nothing
+        finally
+            close(server)
+        end
+    end
+
     # ── Subscription CRUD (mock) ────────────────────────────
     @testset "create_subscription (mock)" begin
         port = free_port()

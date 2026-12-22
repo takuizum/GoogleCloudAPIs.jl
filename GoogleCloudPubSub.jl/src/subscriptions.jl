@@ -14,17 +14,40 @@ _subscription_path(client::PubSubClient, sub_id::AbstractString) =
     "v1/projects/$(client.project)/subscriptions/$(sub_id)"
 
 """
-    create_subscription(client, subscription_id, topic_id; ack_deadline_seconds=10) -> Subscription
+    create_subscription(client, subscription_id, topic_id;
+                        ack_deadline_seconds=10,
+                        enable_message_ordering=false,
+                        dead_letter_topic=nothing,
+                        max_delivery_attempts=5) -> Subscription
 
-Create a pull subscription bound to `topic_id`.
+Create a pull subscription bound to `topic_id`, with optional message ordering
+and dead-letter policy configuration.
 """
 function create_subscription(client::PubSubClient, sub_id::AbstractString,
                               topic_id::AbstractString;
-                              ack_deadline_seconds::Int=10)
-    body = JSON.json(Dict(
+                              ack_deadline_seconds::Int=10,
+                              enable_message_ordering::Bool=false,
+                              dead_letter_topic::Union{AbstractString, Nothing}=nothing,
+                              max_delivery_attempts::Int=5)
+    payload = Dict{String, Any}(
         "topic"              => "projects/$(client.project)/topics/$(topic_id)",
         "ackDeadlineSeconds" => ack_deadline_seconds,
-    ))
+    )
+    if enable_message_ordering
+        payload["enableMessageOrdering"] = true
+    end
+    if dead_letter_topic !== nothing
+        5 <= max_delivery_attempts <= 100 ||
+            throw(ArgumentError("max_delivery_attempts must be between 5 and 100"))
+        dlq_full = startswith(dead_letter_topic, "projects/") ?
+            String(dead_letter_topic) :
+            "projects/$(client.project)/topics/$(dead_letter_topic)"
+        payload["deadLetterPolicy"] = Dict{String, Any}(
+            "deadLetterTopic"     => dlq_full,
+            "maxDeliveryAttempts" => max_delivery_attempts,
+        )
+    end
+    body = JSON.json(payload)
     resp = _request(client, "PUT", _subscription_path(client, sub_id);
                     body=body, content_type="application/json")
     doc = JSON.parse(IOBuffer(resp.body))
@@ -131,4 +154,57 @@ function acknowledge(client::PubSubClient, sub_id::AbstractString,
                      msg::PubSubMessage)
     msg.ack_id === nothing && return nothing
     return acknowledge(client, sub_id, [msg.ack_id])
+end
+
+"""
+    create_snapshot(client, snapshot_id, subscription_id) -> String
+
+Create a snapshot of `subscription_id` and return the fully-qualified snapshot
+resource name.
+"""
+function create_snapshot(client::PubSubClient, snapshot_id::AbstractString,
+                         sub_id::AbstractString)
+    body = JSON.json(Dict(
+        "subscription" => "projects/$(client.project)/subscriptions/$(sub_id)",
+    ))
+    path = "v1/projects/$(client.project)/snapshots/$(snapshot_id)"
+    resp = _request(client, "PUT", path; body=body, content_type="application/json")
+    doc = JSON.parse(IOBuffer(resp.body))
+    return String(get(doc, "name", "projects/$(client.project)/snapshots/$(snapshot_id)"))
+end
+
+"""
+    delete_snapshot(client, snapshot_id) -> Nothing
+
+Delete a Pub/Sub snapshot.
+"""
+function delete_snapshot(client::PubSubClient, snapshot_id::AbstractString)
+    path = "v1/projects/$(client.project)/snapshots/$(snapshot_id)"
+    _request(client, "DELETE", path)
+    return nothing
+end
+
+"""
+    seek(client, subscription_id; time=nothing, snapshot=nothing) -> Nothing
+
+Seek a subscription to either an RFC 3339 timestamp (`time`, e.g.
+`"2026-06-01T00:00:00Z"`) or a `snapshot` (short ID or full resource name).
+Exactly one of `time` or `snapshot` must be provided.
+"""
+function seek(client::PubSubClient, sub_id::AbstractString;
+              time::Union{AbstractString, Nothing}=nothing,
+              snapshot::Union{AbstractString, Nothing}=nothing)
+    (time === nothing) == (snapshot === nothing) &&
+        throw(ArgumentError("Specify exactly one of `time` or `snapshot`"))
+    payload = if time !== nothing
+        Dict("time" => String(time))
+    else
+        snap_full = startswith(snapshot, "projects/") ?
+            String(snapshot) : "projects/$(client.project)/snapshots/$(snapshot)"
+        Dict("snapshot" => snap_full)
+    end
+    path = _subscription_path(client, sub_id) * ":seek"
+    _request(client, "POST", path; body=JSON.json(payload),
+             content_type="application/json", idempotent=true)
+    return nothing
 end

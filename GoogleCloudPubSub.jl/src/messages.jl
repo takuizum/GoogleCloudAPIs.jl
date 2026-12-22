@@ -11,18 +11,33 @@ struct PubSubMessage
     message_id::Union{String, Nothing}
     publish_time::Union{String, Nothing}
     ack_id::Union{String, Nothing}
+    ordering_key::Union{String, Nothing}
 end
 
-PubSubMessage(data::AbstractVector{UInt8}; attributes::AbstractDict=Dict{String,String}()) =
-    PubSubMessage(Vector{UInt8}(data), Dict{String,String}(attributes), nothing, nothing, nothing)
+PubSubMessage(data, attributes, message_id, publish_time, ack_id) =
+    PubSubMessage(data, attributes, message_id, publish_time, ack_id, nothing)
 
-PubSubMessage(data::AbstractString; attributes::AbstractDict=Dict{String,String}()) =
-    PubSubMessage(Vector{UInt8}(data), Dict{String,String}(attributes), nothing, nothing, nothing)
+function PubSubMessage(data::AbstractVector{UInt8};
+                       attributes::AbstractDict=Dict{String,String}(),
+                       ordering_key::Union{AbstractString, Nothing}=nothing)
+    ok = (ordering_key === nothing || isempty(ordering_key)) ? nothing : String(ordering_key)
+    return PubSubMessage(Vector{UInt8}(data), Dict{String,String}(attributes),
+                         nothing, nothing, nothing, ok)
+end
+
+function PubSubMessage(data::AbstractString;
+                       attributes::AbstractDict=Dict{String,String}(),
+                       ordering_key::Union{AbstractString, Nothing}=nothing)
+    return PubSubMessage(Vector{UInt8}(data); attributes=attributes, ordering_key=ordering_key)
+end
 
 function _message_to_json(msg::PubSubMessage)
     d = Dict{String, Any}("data" => Base64.base64encode(msg.data))
     if !isempty(msg.attributes)
         d["attributes"] = msg.attributes
+    end
+    if msg.ordering_key !== nothing && !isempty(msg.ordering_key)
+        d["orderingKey"] = msg.ordering_key
     end
     return d
 end
@@ -54,12 +69,14 @@ function publish(client::PubSubClient, topic_id::AbstractString, msg::PubSubMess
 end
 
 publish(client::PubSubClient, topic_id::AbstractString, data::AbstractVector{UInt8};
-        attributes::AbstractDict=Dict{String,String}()) =
-    publish(client, topic_id, PubSubMessage(data; attributes=attributes))
+        attributes::AbstractDict=Dict{String,String}(),
+        ordering_key::Union{AbstractString, Nothing}=nothing) =
+    publish(client, topic_id, PubSubMessage(data; attributes=attributes, ordering_key=ordering_key))
 
 publish(client::PubSubClient, topic_id::AbstractString, data::AbstractString;
-        attributes::AbstractDict=Dict{String,String}()) =
-    publish(client, topic_id, PubSubMessage(data; attributes=attributes))
+        attributes::AbstractDict=Dict{String,String}(),
+        ordering_key::Union{AbstractString, Nothing}=nothing) =
+    publish(client, topic_id, PubSubMessage(data; attributes=attributes, ordering_key=ordering_key))
 
 function _parse_pull_message(received)
     msg = received["message"]
@@ -72,11 +89,14 @@ function _parse_pull_message(received)
             attrs[String(k)] = String(v)
         end
     end
+    ok = get(msg, "orderingKey", nothing)
+    ordering_key = (ok === nothing || isempty(String(ok))) ? nothing : String(ok)
     return PubSubMessage(
         data,
         attrs,
         haskey(msg, "messageId")   ? String(msg["messageId"])   : nothing,
         haskey(msg, "publishTime") ? String(msg["publishTime"]) : nothing,
         haskey(received, "ackId")  ? String(received["ackId"])  : nothing,
+        ordering_key,
     )
 end
