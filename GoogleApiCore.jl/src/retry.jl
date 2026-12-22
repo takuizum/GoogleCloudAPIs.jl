@@ -61,27 +61,62 @@ function _retry_delay(config::RetryConfig, attempt::Int,
 end
 
 """
+    _is_transient_error(e) -> Bool
+
+Return `true` if `e` is a transient network/transport error (such as a dropped
+connection, EOF, or timeout) that is safe to retry for idempotent requests.
+"""
+function _is_transient_error(e)
+    if e isa EOFError || e isa Base.IOError
+        return true
+    end
+    if isdefined(HTTP, :ConnectError) && e isa HTTP.ConnectError
+        return true
+    end
+    if isdefined(HTTP, :TimeoutError) && e isa HTTP.TimeoutError
+        return true
+    end
+    if isdefined(HTTP, :Exceptions) && isdefined(HTTP.Exceptions, :RequestError) &&
+       e isa HTTP.Exceptions.RequestError
+        return _is_transient_error(e.error)
+    end
+    return false
+end
+
+function _rewind_stream!(stream)
+    stream === nothing && return true
+    try
+        seekstart(stream)
+        truncate(stream, 0)
+        return true
+    catch
+        return false
+    end
+end
+
+"""
     do_request_with_retry(method, url, headers, body; config, sign!, idempotent, kwargs...)
 
 Execute an HTTP request with exponential backoff and jitter.
 
 The optional `sign!` argument is a function `(::HTTP.Request) -> Nothing` that
 mutates the request in-place before each attempt — use it to inject auth
-headers (e.g. `req -> CloudBase.GCP.gcpsign!(req; credentials=creds)`).
-The request object is rebuilt from scratch on every retry so that a refreshed
-token is used automatically.
+headers (e.g. `GoogleAuth.make_signer(creds)`). The request object is rebuilt
+from scratch on every retry so that a refreshed token is used automatically.
 
 `idempotent=true` declares that repeating this request is safe, which enables
-retry of 429/5xx responses for methods other than GET/PUT (notably POST).
-A `Retry-After` header with an integer number of seconds is honoured (capped
-at `config.max_delay`).
+retry of 429/5xx responses and transient transport errors (dropped connections,
+EOF, timeouts) for methods other than GET/PUT (notably POST). A `Retry-After`
+header with an integer number of seconds is honoured (capped at
+`config.max_delay`).
 
 Streaming is supported via the forwarded `kwargs`:
 - An `IO` `body` is streamed as the request body (not buffered into memory);
   such requests are never retried, since a consumed stream cannot be replayed.
 - A `response_stream` IO captures the response body incrementally. When a
-  retry occurs and the stream is seekable, it is rewound and truncated first so
-  bytes from the failed attempt do not accumulate.
+  retry is needed, the stream is rewound and truncated first; if the stream is
+  not seekable/truncatable, the request is not retried so partial bytes from
+  the failed attempt never corrupt the output.
 """
 function do_request_with_retry(method::String, url::String, headers=[], body="";
                                 config::RetryConfig=RetryConfig(),
@@ -92,46 +127,51 @@ function do_request_with_retry(method::String, url::String, headers=[], body="";
     body_bytes = body isa AbstractString ? Vector{UInt8}(codeunits(body)) :
                  (is_io_body ? UInt8[] : body)
     resp_stream = get(values(kwargs), :response_stream, nothing)
+    can_retry_method = method == "GET" || method == "PUT" || idempotent
     attempt = 0
     while true
         attempt += 1
 
-        # Rewind a seekable response_stream before re-attempting so a retried
-        # streaming download does not accumulate bytes from the failed attempt.
-        if attempt > 1 && resp_stream !== nothing
-            try
-                seekstart(resp_stream)
-                truncate(resp_stream, 0)
-            catch
-            end
-        end
-
-        # Build the request for header signing; an IO body is sent separately
-        # so it streams instead of being copied into the request.
-        req = HTTP.Request(method, url, copy(headers), is_io_body ? UInt8[] : copy(body_bytes))
+        # Build the request for header signing; pass body_bytes without copying
+        # to avoid doubling memory for large payloads, and keep IO bodies
+        # separate so they stream instead of being buffered.
+        req = HTTP.Request(method, url, copy(headers), is_io_body ? UInt8[] : body_bytes)
         sign! !== nothing && sign!(req)
         send_body = is_io_body ? body : req.body
-        resp = HTTP.request(req.method, req.target, req.headers, send_body;
-                            status_exception=false, kwargs...)
+
+        resp = try
+            HTTP.request(req.method, req.target, req.headers, send_body;
+                         status_exception=false, kwargs...)
+        catch e
+            if !is_io_body && can_retry_method && _is_transient_error(e) &&
+               attempt < config.max_attempts && _rewind_stream!(resp_stream)
+                sleep_time = _retry_delay(config, attempt, nothing)
+                @debug "Request failed with transient error $(typeof(e)). Retrying in $(round(sleep_time, digits=2)) seconds..." attempt max_attempts = config.max_attempts
+                sleep(sleep_time)
+                continue
+            end
+            rethrow(e)
+        end
 
         # A consumed IO body cannot be replayed, so never retry those.
         retryable = !is_io_body && should_retry(method, resp.status; idempotent=idempotent)
-        if attempt >= config.max_attempts || !retryable
-            if resp.status == 401 || resp.status == 403
-                throw(AuthError(_parse_api_error_body(resp.body, resp.status)))
-            elseif resp.status == 404
-                throw(NotFoundError(url))
-            elseif resp.status >= 400
-                throw(GoogleAPIError(resp.status, _parse_api_error_body(resp.body, resp.status)))
-            end
-            return resp
+        if attempt < config.max_attempts && retryable && _rewind_stream!(resp_stream)
+            retry_after = HTTP.header(resp, "Retry-After", "")
+            sleep_time = _retry_delay(config, attempt,
+                                      isempty(retry_after) ? nothing : retry_after)
+
+            @debug "Request failed with status $(resp.status). Retrying in $(round(sleep_time, digits=2)) seconds..." attempt max_attempts = config.max_attempts
+            sleep(sleep_time)
+            continue
         end
 
-        retry_after = HTTP.header(resp, "Retry-After", "")
-        sleep_time = _retry_delay(config, attempt,
-                                  isempty(retry_after) ? nothing : retry_after)
-
-        @debug "Request failed with status $(resp.status). Retrying in $(round(sleep_time, digits=2)) seconds..." attempt max_attempts = config.max_attempts
-        sleep(sleep_time)
+        if resp.status == 401 || resp.status == 403
+            throw(AuthError(_parse_api_error_body(resp.body, resp.status)))
+        elseif resp.status == 404
+            throw(NotFoundError(url))
+        elseif resp.status >= 400
+            throw(GoogleAPIError(resp.status, _parse_api_error_body(resp.body, resp.status)))
+        end
+        return resp
     end
 end

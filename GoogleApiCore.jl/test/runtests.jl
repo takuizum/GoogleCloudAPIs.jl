@@ -365,4 +365,70 @@ get_next_token(::SzPage) = nothing
         @test !op.done
         @test op._task === nothing
     end
+
+    # ── Issue #50: transport retry, non-seekable stream safety, typed PagedIteratorState ──
+    @testset "_is_transient_error classification" begin
+        @test GoogleApiCore._is_transient_error(EOFError())
+        @test GoogleApiCore._is_transient_error(Base.IOError("reset", 0))
+        @test !GoogleApiCore._is_transient_error(ArgumentError("bad"))
+    end
+
+    @testset "do_request_with_retry: retries transport error on GET, not on non-idempotent POST" begin
+        port = free_port()  # nothing listening on this port
+        cfg = RetryConfig(initial_delay=0.0, max_attempts=3)
+
+        get_attempts = Ref(0)
+        @test_throws Exception do_request_with_retry(
+            "GET", "http://127.0.0.1:$port/", [], "";
+            config=cfg, sign! = (_ -> (get_attempts[] += 1)),
+            retry=false, connect_timeout=1)
+        @test get_attempts[] == 3
+
+        post_attempts = Ref(0)
+        @test_throws Exception do_request_with_retry(
+            "POST", "http://127.0.0.1:$port/", [], "{}";
+            config=cfg, sign! = (_ -> (post_attempts[] += 1)),
+            idempotent=false, retry=false, connect_timeout=1)
+        @test post_attempts[] == 1
+    end
+
+    @testset "do_request_with_retry: non-seekable response_stream is not retried" begin
+        struct NonSeekableIO <: IO
+            buf::Vector{UInt8}
+        end
+        Base.write(io::NonSeekableIO, x::UInt8) = (push!(io.buf, x); 1)
+        Base.unsafe_write(io::NonSeekableIO, p::Ptr{UInt8}, n::UInt) = begin
+            append!(io.buf, unsafe_wrap(Array, p, Int(n)))
+            return Int(n)
+        end
+        Base.isopen(::NonSeekableIO) = true
+        Base.close(::NonSeekableIO) = nothing
+
+        hits = Ref(0)
+        port = free_port()
+        server = HTTP.serve!(port) do _req
+            hits[] += 1
+            HTTP.Response(503, "err")
+        end
+        try
+            cfg = RetryConfig(initial_delay=0.0, max_attempts=3)
+            sink = NonSeekableIO(UInt8[])
+            @test_throws GoogleAPIError do_request_with_retry(
+                "GET", "http://127.0.0.1:$port/", [], "";
+                config=cfg, response_stream=sink)
+            @test hits[] == 1
+        finally
+            close(server)
+        end
+    end
+
+    @testset "PagedIteratorState is concretely parameterized" begin
+        iter = PagedIterator(_ -> OnePage([1, 2]))
+        res = iterate(iter)
+        @test res !== nothing
+        item, state = res
+        @test item == 1
+        @test state isa GoogleApiCore.PagedIteratorState{OnePage}
+        @test isconcretetype(typeof(state))
+    end
 end
